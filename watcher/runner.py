@@ -23,7 +23,7 @@ from pathlib import Path
 
 from . import filters
 from .browser import BrowserSession, SessionExpired
-from .endpoint import EndpointError, MarketplaceEndpoint
+from .endpoint import EndpointError, EndpointUnavailable, MarketplaceEndpoint
 from .marketplace import (
     dump_debug,
     open_search,
@@ -49,6 +49,12 @@ _NOTIF_PRICE = re.compile(r"£\s*([\d,]+)")
 # says so. A quiet search legitimately stands still, so this is a warning and
 # not an error, but half an hour of it is the shape a cached page has.
 _STALE_PAGE_AFTER_S = 20 * 60
+
+# Consecutive `parsed=0` polls before alerting the user and backing off.
+# Facebook's silent rate-limit returns HTTP 200 with `edges: []` and no error;
+# hammering it every 20-45s extends the block and fills data/debug/.
+_EMPTY_POLL_ALERT_AFTER = 10
+_EMPTY_POLL_MAX_BACKOFF_S = 15 * 60
 
 
 def _utc_now() -> str:
@@ -113,6 +119,12 @@ class WatcherRunner:
         self._newest_id: str | None = None
         self._newest_changed_at: float | None = None
         self._stale_page_warned = False
+        # Track consecutive empty (`parsed=0`) polls so a silent Facebook
+        # Marketplace throttle triggers one alert, backs off instead of
+        # hammering the endpoint, and dumps only one debug HTML per streak.
+        self._consecutive_empty_polls = 0
+        self._empty_streak_alerted = False
+        self._empty_dump_labels: set[str] = set()
 
     # -------------------------------------------------------------- control
 
@@ -217,10 +229,13 @@ class WatcherRunner:
                 started = _utc_now()
                 cycle_start = time.monotonic()
                 try:
-                    await self._poll()
+                    parsed = await self._poll()
                     self._record_poll(started, ok=True)
                     failures = 0
                     self.status.consecutive_failures = 0
+                    if parsed == 0 and self._consecutive_empty_polls >= _EMPTY_POLL_ALERT_AFTER:
+                        step = min(5, self._consecutive_empty_polls - _EMPTY_POLL_ALERT_AFTER + 1)
+                        wait = min(_EMPTY_POLL_MAX_BACKOFF_S, cfg.interval_seconds * (2 ** step))
                 except SessionExpired as exc:
                     # Not retried: retrying burns requests while Facebook shows
                     # a login wall. The user must re-authenticate.
@@ -401,7 +416,10 @@ class WatcherRunner:
                 # so a skew shows up as a plainly wrong age in the log rather
                 # than passing unremarked.
                 age_clock = server_time or int(time.time())
-                cards = stamp_created(cards, posted, age_clock)
+                cards = [
+                    card.with_created_clock(age_clock)
+                    for card in stamp_created(cards, posted, age_clock)
+                ]
                 # Having *some* stamps is not enough. The bug this guards
                 # against had a page full of stamps keyed by the listing's
                 # photo id: every card missed, ages fell back to the card's
@@ -422,6 +440,8 @@ class WatcherRunner:
                         await dump_debug(page, cfg.debug_dir, "no-stamps-matched")
                 read_at = time.monotonic() - render_delay
             elif cards:
+                if server_time is not None:
+                    cards = [card.with_created_clock(server_time) for card in cards]
                 # Ages drive the freshness gate, so losing them silently would
                 # stop every alert while the log still looked healthy. Say
                 # what the consequence is: the gate falls back to the card's
@@ -433,10 +453,15 @@ class WatcherRunner:
                     "can read an old listing as brand new",
                     label, len(cards),
                 )
-            # --debug keeps an HTML/screenshot of every empty or partial parse.
-            # Without it, a dump is only written on a fully empty poll, so a
-            # months-long run doesn't fill the disk with pages.
-            if cfg.debug or not cards:
+            # --debug keeps an HTML/screenshot of every poll. Without it, write
+            # at most one dump per consecutive empty streak so a multi-day
+            # Facebook throttle does not fill gigabytes of disk.
+            if cards:
+                self._empty_dump_labels.discard(label)
+                if cfg.debug:
+                    await dump_debug(page, cfg.debug_dir, f"debug-{label}")
+            elif cfg.debug or label not in self._empty_dump_labels:
+                self._empty_dump_labels.add(label)
                 await dump_debug(page, cfg.debug_dir, f"no-cards-{label}")
             if unparsed:
                 log.warning("%s search: %d card(s) could not be parsed", label, unparsed)
@@ -501,6 +526,10 @@ class WatcherRunner:
                     )
                     return cards, read_at
                 raise EndpointError("response held no listings")
+            except SessionExpired:
+                raise
+            except EndpointUnavailable as exc:
+                log.debug("%s search: %s; using page scrape", label, exc)
             except Exception as exc:  # noqa: BLE001 - fall back to page scrape
                 log.warning(
                     "GraphQL endpoint failed for %s search: %s; falling back to page scrape",
@@ -534,6 +563,8 @@ class WatcherRunner:
         # waits to be judged.
         read_wall: float | None = None
         for (label, _url), result in zip(searches, results):
+            if isinstance(result, SessionExpired):
+                raise result
             if isinstance(result, BaseException):
                 errors.append(f"{label}: {result}")
                 continue
@@ -547,12 +578,7 @@ class WatcherRunner:
                 if card.id in seen:
                     continue
                 seen.add(card.id)
-                # A card without a timestamp is only as good as the clock the
-                # page carries; anchor it there so the gate below never has to
-                # fall back to this machine's clock.
-                cards.append(
-                    card if read_at is None else card.with_created_clock(int(read_at))
-                )
+                cards.append(card)
 
         self._note_page_freshness(cards)
 
@@ -698,6 +724,31 @@ class WatcherRunner:
         self.status.last_error = None
         log.info("Poll: parsed=%d new=%d", len(cards), alerted)
         self.last_result = (len(cards), alerted)
+
+        if cards:
+            if self._empty_streak_alerted:
+                log.info(
+                    "Marketplace search recovered after %d empty poll(s) (%d listing(s))",
+                    self._consecutive_empty_polls,
+                    len(cards),
+                )
+            self._consecutive_empty_polls = 0
+            self._empty_streak_alerted = False
+        else:
+            self._consecutive_empty_polls += 1
+            if (
+                self._consecutive_empty_polls >= _EMPTY_POLL_ALERT_AFTER
+                and not self._empty_streak_alerted
+            ):
+                self._empty_streak_alerted = True
+                log.error(
+                    "Marketplace search returned 0 listings for %d consecutive polls "
+                    "— Facebook may have temporarily rate-limited this account; backing off",
+                    self._consecutive_empty_polls,
+                )
+                async with Notifier(cfg) as notifier:
+                    await notifier.alert_empty_polls(self._consecutive_empty_polls)
+
         return len(cards)
 
     # --------------------------------------------------------------- probe

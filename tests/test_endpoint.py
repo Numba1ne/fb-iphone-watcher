@@ -5,12 +5,24 @@ Run: python -m tests.test_endpoint
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from watcher.endpoint import parse_payload, variables_for, CapturedCall
+import watcher.endpoint as endpoint_mod
+from tests.test_notify import base_config
+from watcher.endpoint import (
+    CapturedCall,
+    EndpointError,
+    EndpointUnavailable,
+    MarketplaceEndpoint,
+    decode_graphql_body,
+    parse_payload,
+    variables_for,
+)
 
 
 def check(label: str, condition: bool) -> None:
@@ -86,9 +98,61 @@ def test_variables_for() -> None:
     check("radius updated", out["params"]["browse_request_params"]["filter_radius_km"] == 40)
 
 
+def test_decode_graphql_body() -> None:
+    plain = decode_graphql_body('{"data":{"ok":true}}')
+    check("plain JSON decoded", plain == {"data": {"ok": True}})
+
+    prefixed = decode_graphql_body('for (;;);{"data":{"ok":true}}')
+    check("for (;;); prefix stripped", prefixed == {"data": {"ok": True}})
+
+    ndjson = decode_graphql_body('for (;;);{"a":1}\n{"b":2}\n')
+    check("NDJSON chunks decoded", ndjson == [{"a": 1}, {"b": 2}])
+
+
+async def test_capture_unavailable_cached_per_context() -> None:
+    cfg = base_config(telegram=False, discord=False)
+    ep = MarketplaceEndpoint(cfg)
+    capture_count = 0
+
+    class DummySession:
+        def __init__(self) -> None:
+            self._context = object()
+
+    async def empty_capture(session, cfg, url):
+        nonlocal capture_count
+        capture_count += 1
+        return []
+
+    sess = DummySession()
+    with patch.object(endpoint_mod, "capture_calls", empty_capture):
+        first_err = None
+        try:
+            await ep.ensure(sess, "https://www.facebook.com/marketplace/x/search/?query=iphone")
+        except EndpointError as exc:
+            first_err = exc
+        check("first empty capture raises EndpointError", first_err is not None)
+
+        second_err = None
+        try:
+            await ep.ensure(sess, "https://www.facebook.com/marketplace/x/search/?query=iphone")
+        except EndpointUnavailable as exc:
+            second_err = exc
+        check("second call on same context skips capture", second_err is not None and capture_count == 1)
+
+        # Simulate browser restart swapping _context on the same BrowserSession.
+        sess._context = object()
+        try:
+            await ep.ensure(sess, "https://www.facebook.com/marketplace/x/search/?query=iphone")
+        except EndpointError:
+            pass
+        check("new browser context retries capture once", capture_count == 2)
+
+
 def main() -> int:
     test_parse_payload()
     test_variables_for()
+    test_decode_graphql_body()
+    asyncio.run(test_capture_unavailable_cached_per_context())
     print("all endpoint checks passed")
     return 0
 

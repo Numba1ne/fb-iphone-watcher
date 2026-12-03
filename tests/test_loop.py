@@ -622,6 +622,135 @@ async def main() -> int:
         )
         check("the stale-page warning is said once per streak", len(claims) == 1)
 
+    # 20. SessionExpired must propagate out of _poll (never downgraded to
+    # RuntimeError by asyncio.gather), so the runner halts and alerts the user.
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cfg = make_cfg(
+            Path(tmpdir),
+            second_search=True,
+            second_search_radius_km=40,
+            second_search_drop_max_price=True,
+        )
+        expired_alerts: list[str] = []
+
+        async def expired_open(session, cfg, url=None):
+            raise runner_mod.SessionExpired("A login form is visible instead of listings")
+
+        from watcher.notify import Notifier
+
+        async def capture_expired(self, detail: str):
+            expired_alerts.append(detail)
+
+        runner = WatcherRunner(cfg)
+        with (
+            patch.object(runner_mod, "BrowserSession", lambda cfg: FakeSession()),
+            patch.object(runner_mod, "open_search", expired_open),
+            patch.object(Notifier, "alert_session_expired", capture_expired),
+        ):
+            await runner.start()
+            deadline = asyncio.get_event_loop().time() + 5
+            while runner.running and asyncio.get_event_loop().time() < deadline:
+                await asyncio.sleep(0.02)
+            await runner.stop()
+        check(
+            "SessionExpired stops the runner with session_expired=True",
+            runner.status.state == "failed" and runner.status.session_expired is True,
+        )
+        check(
+            "SessionExpired triggers alert_session_expired",
+            len(expired_alerts) == 1 and "login form" in expired_alerts[0],
+        )
+
+    # 21. Unstamped cards must not receive time.monotonic() as a Unix epoch
+    # (which would corrupt listed_at to 1970-01-01).
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cfg = make_cfg(Path(tmpdir), max_listed_minutes=8, first_run_silent=False)
+        cards = [
+            Listing.from_card("1", "iPhone 13 128GB", 280, "Croydon, London", listed_text="2 hours ago"),
+            Listing.from_card("2", "iPhone 14 128GB", 380, "Croydon, London"),
+        ]
+        sent: list[Listing] = []
+        runner = WatcherRunner(cfg)
+        now = int(time.time())
+
+        async def fake_open_one(session, cfg, url=None):
+            return FakePage()
+
+        async def fake_parse_two(page, limit):
+            return list(cards), 0
+
+        async def partial_times(page):
+            # Only card "2" is dated; card "1" keeps its badge wording.
+            return {"2": now - 120}, now
+
+        from watcher.notify import Notifier
+
+        async def capture_sent(self, listing):
+            sent.append(listing)
+            return True
+
+        with (
+            patch.object(runner_mod, "BrowserSession", lambda cfg: FakeSession()),
+            patch.object(runner_mod, "open_search", fake_open_one),
+            patch.object(runner_mod, "parse_cards", fake_parse_two),
+            patch.object(runner_mod, "read_creation_times", partial_times),
+            patch.object(Notifier, "send", capture_sent),
+        ):
+            await runner.poll_once()
+        with Store(cfg.db_path) as store:
+            rows_by_id = {r["id"]: r for r in store.search_listings(limit=10)[0]}
+        check(
+            "unstamped card listed_at uses server epoch, not 1970 monotonic time",
+            rows_by_id["1"]["listed_at"] is not None
+            and not rows_by_id["1"]["listed_at"].startswith("1970-"),
+        )
+
+    # 22. Consecutive empty polls (silent Facebook rate-limit) dump debug HTML
+    # only once per streak and alert once after the threshold, then reset once
+    # listings come back.
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cfg = make_cfg(Path(tmpdir))
+        empty_alerts: list[int] = []
+        dump_calls: list[str] = []
+        current_cards: list[Listing] = []
+        runner = WatcherRunner(cfg)
+
+        async def fake_open_empty(session, cfg, url=None):
+            return FakePage()
+
+        async def fake_parse_var(page, limit):
+            return list(current_cards), 0
+
+        async def fake_times_empty(page):
+            return {}, None
+
+        async def fake_dump(page, debug_dir, reason):
+            dump_calls.append(reason)
+            return Path(debug_dir) / f"{reason}.html"
+
+        from watcher.notify import Notifier
+
+        async def capture_empty_alert(self, count: int):
+            empty_alerts.append(count)
+
+        with (
+            patch.object(runner_mod, "BrowserSession", lambda cfg: FakeSession()),
+            patch.object(runner_mod, "open_search", fake_open_empty),
+            patch.object(runner_mod, "parse_cards", fake_parse_var),
+            patch.object(runner_mod, "read_creation_times", fake_times_empty),
+            patch.object(runner_mod, "dump_debug", fake_dump),
+            patch.object(runner_mod, "_EMPTY_POLL_ALERT_AFTER", 3),
+            patch.object(Notifier, "alert_empty_polls", capture_empty_alert),
+        ):
+            for _ in range(5):
+                await runner.poll_once()
+            check("empty streak writes only one debug dump", len(dump_calls) == 1)
+            check("empty streak alerts once at threshold", empty_alerts == [3])
+
+            current_cards.append(CARD_LIST[0])
+            await runner.poll_once()
+            check("recovery resets consecutive empty counter", runner._consecutive_empty_polls == 0)
+
     print()
     if failures:
         print(f"{len(failures)} check(s) failed")

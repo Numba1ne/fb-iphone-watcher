@@ -100,6 +100,15 @@ class Notifier:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
+    async def alert_empty_polls(self, count: int) -> None:
+        text = (
+            "⚠️ <b>Marketplace search returning 0 listings</b>\n"
+            f"Facebook has returned empty results for {count} consecutive polls.\n"
+            "The account may be temporarily rate-limited or restricted from Marketplace "
+            "search. Backing off poll frequency until results return."
+        )
+        await self.send_text(text)
+
     # ------------------------------------------------------------- internals
 
     async def _post(self, url: str, payload: dict, *, label: str) -> bool:

@@ -62,8 +62,11 @@ _CREATION_TIME = re.compile(
     re.DOTALL,
 )
 # Facebook's clock as it rendered the page. Used to warn about a skewed local
-# clock, which would otherwise silently mis-judge every age.
+# clock, which would otherwise silently mis-judge every age. Facebook moved
+# away from `server_time` in newer HTML payloads to `timeOfResponseStart` /
+# `timeOfRequestStart`; try `server_time` first and fall back to those.
 _SERVER_TIME = re.compile(r'"server_time":(\d{10})')
+_FALLBACK_SERVER_TIME = re.compile(r'"timeOf(?:Response|Request)Start":(\d{10})')
 
 
 def _bust_cache(url: str) -> str:
@@ -107,17 +110,26 @@ async def open_search(
         await page.close()
         raise RuntimeError(f"Timed out loading search page: {target}") from exc
 
-    await session.assert_logged_in(page)
-
     try:
-        # Short on purpose: this only decides how long to wait for the first
-        # card before parsing anyway. At 15s an empty secondary search added a
-        # quarter of a minute to every poll.
-        await page.wait_for_selector(SELECTORS["listing_anchor"], timeout=8000)
-    except PlaywrightTimeout:
-        # Not fatal by itself — an empty result set for a narrow search is
-        # legitimate. The caller decides whether zero listings is suspicious.
-        log.debug("No listing anchors appeared within 8s")
+        await session.assert_logged_in(page)
+
+        try:
+            # Short on purpose: this only decides how long to wait for the first
+            # card before parsing anyway. At 15s an empty secondary search added a
+            # quarter of a minute to every poll.
+            await page.wait_for_selector(SELECTORS["listing_anchor"], timeout=8000)
+        except PlaywrightTimeout:
+            # Not fatal by itself — an empty result set for a narrow search is
+            # legitimate. The caller decides whether zero listings is suspicious.
+            log.debug("No listing anchors appeared within 8s")
+
+        # Re-check after client-side rendering: Facebook often mounts the
+        # "See more on Facebook" login modal after domcontentloaded while
+        # still rendering stale cached cards behind it.
+        await session.assert_logged_in(page)
+    except Exception:
+        await page.close()
+        raise
 
     return page
 
@@ -293,7 +305,7 @@ def parse_creation_times(html: str) -> tuple[dict[str, int], int | None]:
     caller must treat that as "age unknown", never as "brand new".
     """
     posted = {str(item_id): int(stamp) for item_id, stamp in _CREATION_TIME.findall(html)}
-    server = _SERVER_TIME.search(html)
+    server = _SERVER_TIME.search(html) or _FALLBACK_SERVER_TIME.search(html)
     return posted, (int(server.group(1)) if server else None)
 
 
@@ -316,6 +328,17 @@ def stamp_created(listings: list[Listing], posted: dict[str, int], now_epoch: in
     ]
 
 
+_MAX_DEBUG_DUMPS = 20
+
+
+def _prune_debug_dir(out: Path, *, keep: int = _MAX_DEBUG_DUMPS) -> None:
+    """Keep only the newest `keep` debug dumps so a multi-day outage can't fill disk."""
+    htmls = sorted(out.glob("*.html"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for old_html in htmls[keep:]:
+        old_html.unlink(missing_ok=True)
+        old_html.with_suffix(".png").unlink(missing_ok=True)
+
+
 async def dump_debug(page: Page, debug_dir: str, reason: str) -> Path:
     """Save a screenshot and the page HTML so a failed parse is diagnosable."""
     out = Path(debug_dir)
@@ -329,5 +352,6 @@ async def dump_debug(page: Page, debug_dir: str, reason: str) -> Path:
         await page.screenshot(path=str(shot_path), full_page=True)
     except Exception:  # noqa: BLE001 - a screenshot failure must not mask the real error
         log.warning("Could not capture screenshot for debug dump")
+    _prune_debug_dir(out)
     log.info("Debug dump written to %s", html_path)
     return html_path

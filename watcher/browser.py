@@ -40,6 +40,32 @@ async def _session_state(context: BrowserContext) -> tuple[bool, str]:
     return True, "c_user and xs present"
 
 
+def _session_state_path(cfg: AppConfig) -> Path:
+    return Path(cfg.user_data_dir).parent / "browser-state.json"
+
+
+async def save_session_state(
+    context: BrowserContext, cfg: AppConfig
+) -> tuple[bool, str]:
+    """Persist the live Facebook session cookies to data/browser-state.json.
+
+    Chromium drops session-scoped c_user/xs cookies on a clean exit, so saving
+    them while live (at sign-in and before each periodic browser restart) keeps
+    rotated cookies intact across restarts.
+    """
+    ok, detail = await _session_state(context)
+    if not ok:
+        return False, detail
+    state = _session_state_path(cfg)
+    try:
+        state.parent.mkdir(parents=True, exist_ok=True)
+        await context.storage_state(path=str(state))
+        return True, str(state)
+    except Exception as exc:  # noqa: BLE001 - best-effort persistence
+        log.warning("Could not save session cookies to %s: %s", state.name, exc)
+        return False, str(exc)
+
+
 async def restore_saved_session(
     context: BrowserContext, cfg: AppConfig
 ) -> tuple[bool, str]:
@@ -58,7 +84,7 @@ async def restore_saved_session(
     ok, detail = await _session_state(context)
     if ok:
         return True, detail
-    state = Path(cfg.user_data_dir).parent / "browser-state.json"
+    state = _session_state_path(cfg)
     if state.exists():
         try:
             cookies = json.loads(state.read_text(encoding="utf-8")).get("cookies") or []
@@ -129,6 +155,9 @@ class BrowserSession:
 
     async def stop(self) -> None:
         if self._context is not None:
+            # Snapshot live cookies before closing so rotated session cookies
+            # survive the periodic browser restart.
+            await save_session_state(self._context, self.cfg)
             await self._context.close()
             self._context = None
         if self._playwright is not None:

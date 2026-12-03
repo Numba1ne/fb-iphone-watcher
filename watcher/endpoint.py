@@ -49,6 +49,10 @@ class EndpointError(RuntimeError):
     """Raised when the captured GraphQL call cannot be replayed."""
 
 
+class EndpointUnavailable(EndpointError):
+    """Raised when this browser session has no replayable Marketplace GraphQL call."""
+
+
 @dataclass(frozen=True)
 class CapturedCall:
     """One GraphQL POST as Facebook's own page issued it."""
@@ -330,6 +334,35 @@ def parse_payload(payload: Any, limit: int) -> tuple[list[Listing], int | None]:
     return cards, server_time
 
 
+def decode_graphql_body(text: str) -> Any:
+    """Parse Facebook's GraphQL response body (JSON, `for (;;);`, or NDJSON)."""
+    cleaned = text.lstrip()
+    if cleaned.startswith("for (;;);"):
+        cleaned = cleaned[len("for (;;);") :].lstrip()
+    if not cleaned:
+        raise EndpointError("empty GraphQL response body")
+    try:
+        return json.loads(cleaned)
+    except ValueError:
+        chunks = []
+        for line in cleaned.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                chunks.append(json.loads(line))
+            except ValueError:
+                continue
+        if not chunks:
+            raise EndpointError("unparseable GraphQL response body")
+        return chunks
+
+
+def _context_key(session: Any) -> Any:
+    """Identify the underlying browser context so restarts reset cached state."""
+    return getattr(session, "_context", None) or session
+
+
 class MarketplaceEndpoint:
     """Captures and replays Facebook's own Marketplace search query."""
 
@@ -339,29 +372,50 @@ class MarketplaceEndpoint:
         self._preferred: CapturedCall | None = None
         self._lock = asyncio.Lock()
         self._session: Any = None
+        self._unavailable_for_session: Any = None
 
     def invalidate(self) -> None:
-        """Forget captured queries after a browser restart."""
+        """Forget captured queries after a browser restart or replay error."""
         self._calls = []
         self._preferred = None
 
     async def ensure(self, session: BrowserSession, url: str) -> None:
         # A browser restart hands us a new context; captured queries cannot be
         # replayed against the old one's cookies and tokens.
-        if self._session is not session:
+        key = _context_key(session)
+        if self._session is not key:
             self.invalidate()
-            self._session = session
+            self._unavailable_for_session = None
+            self._session = key
+        if self._unavailable_for_session is key:
+            raise EndpointUnavailable(
+                "No Marketplace GraphQL call was visible on this browser session"
+            )
         if self._calls:
             return
         async with self._lock:
-            if self._session is not session:
+            key = _context_key(session)
+            if self._session is not key:
                 self.invalidate()
-                self._session = session
+                self._unavailable_for_session = None
+                self._session = key
+            if self._unavailable_for_session is key:
+                raise EndpointUnavailable(
+                    "No Marketplace GraphQL call was visible on this browser session"
+                )
             if self._calls:
                 return
             calls = await capture_calls(session, self.cfg, url)
             if not calls:
-                raise EndpointError("No Marketplace GraphQL call was visible on the search page")
+                # Facebook SSR-embeds initial search results on many rollouts
+                # without firing an XHR GraphQL POST. Remember that for this
+                # browser session so every poll does not waste an extra page
+                # load trying to capture a call that is not there.
+                self._unavailable_for_session = key
+                raise EndpointError(
+                    "No Marketplace GraphQL call was visible on the search page "
+                    "(using page scrape until next browser restart)"
+                )
             self._calls = calls
             self._preferred = None
 
@@ -390,7 +444,7 @@ class MarketplaceEndpoint:
                 )
                 if response.status >= 400:
                     raise EndpointError(f"HTTP {response.status}")
-                payload = await response.json()
+                payload = decode_graphql_body(await response.text())
                 cards, _server_time = parse_payload(payload, limit)
                 if not cards:
                     raise EndpointError("response held no dated listings")

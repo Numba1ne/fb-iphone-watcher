@@ -127,6 +127,9 @@ async def main() -> int:
     check("the photo id is not mistaken for the listing", "999" not in posted)
     check("Facebook's server clock is read too", server == 1794217246)
 
+    _, fallback_server = parse_creation_times('{"timeOfResponseStart":1796301999}')
+    check("fallback server clock reads timeOfResponseStart", fallback_server == 1796301999)
+
     posted, server = parse_creation_times("<html>nothing here</html>")
     check("a page with no timestamps yields none", posted == {} and server is None)
 

@@ -20,7 +20,7 @@ from pathlib import Path
 
 from playwright.async_api import async_playwright
 
-from .browser import _USER_AGENT
+from .browser import _USER_AGENT, save_session_state
 from .models import AppConfig
 
 # Where to stand while signing in: the notifications page is the one the probe
@@ -82,8 +82,11 @@ async def sign_in(cfg: AppConfig, timeout_s: float = DEFAULT_TIMEOUT_S) -> int:
 
         ok, reason = await has_session(context)
         if ok and not await _on_login_wall(page):
+            saved, saved_detail = await save_session_state(context, cfg)
             print(f"\n  Already signed in ({reason}) and the notifications page loads.")
-            print("  Nothing to do. Restart the watcher if it is running.")
+            if saved:
+                print(f"  Session cookies saved to {saved_detail}.")
+            print("  Nothing else to do. Restart the watcher if it is running.")
             return 0
 
         print(f"\n  Not signed in: {reason}.")
@@ -120,12 +123,11 @@ async def sign_in(cfg: AppConfig, timeout_s: float = DEFAULT_TIMEOUT_S) -> int:
         # Facebook issues c_user/xs as session cookies for some sign-ins and
         # Chromium drops those on a clean exit. Write them out while they are
         # still live; watcher.browser re-applies them at every startup.
-        state = Path(cfg.user_data_dir).parent / "browser-state.json"
-        try:
-            await context.storage_state(path=str(state))
-            print(f"\n  Session cookies written to {state}")
-        except Exception as exc:  # noqa: BLE001 - verification already passed
-            print(f"\n  Signed in, but could not write {state}: {exc}")
+        saved, saved_detail = await save_session_state(context, cfg)
+        if saved:
+            print(f"\n  Session cookies written to {saved_detail}")
+        else:
+            print(f"\n  Signed in, but could not write session cookies: {saved_detail}")
             print("  The profile may be signed out again after this process exits.")
 
         print("\n  Signed in and the notifications page loads. Session saved.")
