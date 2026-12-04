@@ -118,6 +118,11 @@ class BrowserSession:
 
     async def start(self) -> None:
         Path(self.cfg.user_data_dir).mkdir(parents=True, exist_ok=True)
+        # The browser is closed here, so this is the one safe moment to trim
+        # its caches. Login cookies are untouched.
+        from .housekeeping import clear_browser_caches
+
+        clear_browser_caches(self.cfg.user_data_dir)
         self._playwright = await async_playwright().start()
         self._context = await self._playwright.chromium.launch_persistent_context(
             user_data_dir=self.cfg.user_data_dir,

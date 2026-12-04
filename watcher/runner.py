@@ -24,6 +24,7 @@ from pathlib import Path
 from . import filters
 from .browser import BrowserSession, SessionExpired
 from .endpoint import EndpointError, EndpointUnavailable, MarketplaceEndpoint
+from .housekeeping import Housekeeper
 from .marketplace import (
     dump_debug,
     open_search,
@@ -119,6 +120,7 @@ class WatcherRunner:
         self.last_result: tuple[int, int] = (0, 0)  # (parsed, alerted) from the last attempt
         self._notif_log: NotificationLog | None = None
         self._endpoint = MarketplaceEndpoint(cfg) if cfg.use_graphql_endpoint else None
+        self._housekeeper = Housekeeper(cfg)
         # True until the first poll that actually reads listings. That poll
         # records whatever is already on the search page without alerting: after
         # an overnight stop the page is full of yesterday's listings, and
@@ -235,6 +237,7 @@ class WatcherRunner:
 
     async def _run(self) -> None:
         cfg = self.cfg
+        self._housekeeper.run()
         if not await self._start_browser():
             return
 
@@ -332,6 +335,7 @@ class WatcherRunner:
                         log.exception("Browser restart failed")
                         self._session = None
                     polls_since_restart = 0
+                    self._housekeeper.run()
 
                 # A heartbeat every poll: with a 20s cadence the log would
                 # otherwise be silent for long stretches, and a silent log is

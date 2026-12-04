@@ -351,6 +351,100 @@ def test_quiet_hours_loaded_from_config():
         assert config.load(path).quiet_hours == (30, 420)
 
 
+# ------------------------------------------------------------- housekeeping
+
+
+def test_cache_cleanup_keeps_login_cookies():
+    from watcher.housekeeping import clear_browser_caches
+
+    with tempfile.TemporaryDirectory() as tmp:
+        profile = Path(tmp)
+        for rel in ("Default/Cache/data_1", "Default/Code Cache/js/x", "GrShaderCache/s"):
+            (profile / rel).parent.mkdir(parents=True, exist_ok=True)
+            (profile / rel).write_bytes(b"x" * 100)
+        cookies = profile / "Default" / "Network" / "Cookies"
+        cookies.parent.mkdir(parents=True)
+        cookies.write_bytes(b"session")
+        local_storage = profile / "Default" / "Local Storage" / "leveldb"
+        local_storage.mkdir(parents=True)
+
+        assert clear_browser_caches(tmp, max_bytes=10_000) == 0, "under the limit: untouched"
+        assert (profile / "Default" / "Cache").exists()
+
+        assert clear_browser_caches(tmp, max_bytes=10) == 300
+        assert not (profile / "Default" / "Cache").exists()
+        assert not (profile / "Default" / "Code Cache").exists()
+        assert not (profile / "GrShaderCache").exists()
+        assert cookies.read_bytes() == b"session", "login cookies must survive"
+        assert local_storage.exists()
+
+
+def test_debug_prune_keeps_newest_and_recent():
+    import os
+    import time
+
+    from watcher.housekeeping import prune_debug_dumps
+
+    with tempfile.TemporaryDirectory() as tmp:
+        now = time.time()
+        folder = Path(tmp)
+        # 8 dumps, the oldest 7 days old; each a .html + .png pair.
+        for index in range(8):
+            age_days = 7 - index
+            stamp = now - age_days * 86400
+            for suffix in (".html", ".png"):
+                path = folder / f"dump-{index}{suffix}"
+                path.write_text("x")
+                os.utime(path, (stamp, stamp))
+        removed = prune_debug_dumps(tmp, max_age_days=3, always_keep=2, now=now)
+        left = sorted(p.stem for p in folder.glob("*.html"))
+        # The 2 newest are always kept; of the rest, only those more than 3
+        # days old go. dump-4 is exactly 3 days old, so it stays.
+        assert left == ["dump-4", "dump-5", "dump-6", "dump-7"], left
+        assert removed == 8
+        assert not (folder / "dump-0.png").exists()
+
+        # always_keep wins over age: nothing is deleted below the floor.
+        assert prune_debug_dumps(tmp, max_age_days=0, always_keep=10, now=now + 10**6) == 0
+
+
+def test_store_prunes_old_listings():
+    from datetime import datetime, timedelta, timezone
+
+    with tempfile.TemporaryDirectory() as tmp:
+        with Store(str(Path(tmp) / "t.db")) as store:
+            old = (datetime.now(timezone.utc) - timedelta(days=40)).isoformat(timespec="seconds")
+            new = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            store.claim(Listing.from_card("1", "iPhone 12", 200, "X"), now=old, alert=False)
+            store.claim(Listing.from_card("2", "iPhone 13", 300, "X"), now=new, alert=False)
+            assert store.prune_listings(older_than_days=30) == 1
+            assert store.count() == 1
+
+
+def test_console_logging_quiet_only_for_unrotated_files():
+    import os
+    from unittest.mock import patch
+
+    from watcher.logging_setup import _console_is_unrotated_file
+
+    class FakeStream:
+        def __init__(self, tty):
+            self._tty = tty
+
+        def isatty(self):
+            return self._tty
+
+    with patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("JOURNAL_STREAM", None)
+        with patch("sys.stderr", FakeStream(False)):
+            assert _console_is_unrotated_file() is True
+        with patch("sys.stderr", FakeStream(True)):
+            assert _console_is_unrotated_file() is False
+    with patch.dict(os.environ, {"JOURNAL_STREAM": "8:1234"}):
+        with patch("sys.stderr", FakeStream(False)):
+            assert _console_is_unrotated_file() is False
+
+
 if __name__ == "__main__":
     failed = 0
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]

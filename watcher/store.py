@@ -123,6 +123,20 @@ class Store:
     def count(self) -> int:
         return self._conn.execute("SELECT COUNT(*) FROM listings").fetchone()[0]
 
+    def prune_listings(self, *, older_than_days: int) -> int:
+        """Delete listings first seen more than `older_than_days` ago.
+
+        Safe for de-duplication: the search only shows the last day's
+        listings, and anything that did resurface would be weeks old and
+        stopped by the freshness gate. Returns rows deleted.
+        """
+        cursor = self._conn.execute(
+            "DELETE FROM listings WHERE datetime(first_seen) < datetime('now', ?)",
+            (f"-{int(older_than_days)} days",),
+        )
+        self._conn.commit()
+        return cursor.rowcount
+
     # ------------------------------------------------------- dashboard reads
 
     def record_poll(

@@ -4,7 +4,24 @@ from __future__ import annotations
 
 import logging
 import logging.handlers
+import os
+import sys
 from pathlib import Path
+
+
+def _console_is_unrotated_file() -> bool:
+    """True when stderr goes to a plain file nothing rotates.
+
+    A macOS LaunchAgent sends output to a file (StandardErrorPath) that only
+    ever grows, duplicating bot.log line for line. A terminal and systemd's
+    journal (which sets JOURNAL_STREAM and rotates itself) are fine.
+    """
+    if os.environ.get("JOURNAL_STREAM"):
+        return False
+    try:
+        return not sys.stderr.isatty()
+    except (AttributeError, ValueError):
+        return False
 
 
 def configure(log_path: str, *, verbose: bool = False) -> None:
@@ -16,7 +33,8 @@ def configure(log_path: str, *, verbose: bool = False) -> None:
     root.handlers.clear()
 
     console = logging.StreamHandler()
-    console.setLevel(level)
+    # bot.log already has every line; an unrotated copy only needs problems.
+    console.setLevel(logging.WARNING if _console_is_unrotated_file() else level)
     console.setFormatter(logging.Formatter("%(asctime)s  %(levelname)-7s %(message)s", "%H:%M:%S"))
     root.addHandler(console)
 
