@@ -300,6 +300,57 @@ def test_secondary_url_matches_primary_when_unchanged():
     assert spec.build_url() == spec.build_url(radius_km=25, drop_max_price=False)
 
 
+# ------------------------------------------------------------- quiet hours
+
+
+def test_quiet_hours_parsing():
+    from watcher.config import ConfigError, _parse_quiet_hours
+
+    assert _parse_quiet_hours("00:30-07:00") == (30, 420)
+    assert _parse_quiet_hours(" 23:30 - 06:15 ") == (1410, 375)
+    assert _parse_quiet_hours("") is None
+    assert _parse_quiet_hours(None) is None
+    for bad in ("7-9", "25:00-07:00", "00:30", "07:00-07:00", "aa:bb-cc:dd"):
+        try:
+            _parse_quiet_hours(bad)
+        except ConfigError:
+            continue
+        raise AssertionError(f"{bad!r} should be rejected")
+
+
+def test_quiet_hours_window():
+    from datetime import datetime
+
+    from watcher.runner import quiet_seconds_left
+
+    def at(hour, minute):
+        return datetime(2026, 12, 4, hour, minute)
+
+    night = (30, 420)  # 00:30-07:00
+    assert quiet_seconds_left(night, at(0, 29)) is None
+    assert quiet_seconds_left(night, at(0, 30)) == 390 * 60
+    assert quiet_seconds_left(night, at(6, 59)) == 60
+    assert quiet_seconds_left(night, at(7, 0)) is None
+
+    wrapping = (1410, 375)  # 23:30-06:15
+    assert quiet_seconds_left(wrapping, at(23, 30)) == (30 + 375) * 60
+    assert quiet_seconds_left(wrapping, at(2, 0)) == 255 * 60
+    assert quiet_seconds_left(wrapping, at(12, 0)) is None
+    assert quiet_seconds_left(None, at(2, 0)) is None
+
+
+def test_quiet_hours_loaded_from_config():
+    text = (
+        "search:\n  city_slug: london\n  query: iphone\n"
+        "polling:\n  quiet_hours: \"00:30-07:00\"\n"
+        "notifications:\n  telegram: false\n  discord: false\n"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "config.yaml"
+        path.write_text(text)
+        assert config.load(path).quiet_hours == (30, 420)
+
+
 if __name__ == "__main__":
     failed = 0
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]

@@ -50,6 +50,34 @@ def _as_int(value: Any, label: str) -> int | None:
         raise ConfigError(f"{label} must be a whole number, got {value!r}") from exc
 
 
+def _parse_quiet_hours(value: Any) -> tuple[int, int] | None:
+    """Parse "HH:MM-HH:MM" into (start, end) minutes since midnight.
+
+    Empty or missing means no quiet hours. The window may wrap past midnight
+    ("23:30-07:00"). A window whose start equals its end is rejected rather
+    than guessed at: it could mean "never" or "always".
+    """
+    if value in (None, "", False):
+        return None
+    text = str(value).strip()
+    try:
+        start_text, end_text = (part.strip() for part in text.split("-"))
+        minutes = []
+        for part in (start_text, end_text):
+            hour_text, minute_text = part.split(":")
+            hour, minute = int(hour_text), int(minute_text)
+            if not (0 <= hour <= 23 and 0 <= minute <= 59):
+                raise ValueError(part)
+            minutes.append(hour * 60 + minute)
+    except ValueError as exc:
+        raise ConfigError(
+            f"polling.quiet_hours must look like \"00:30-07:00\", got {value!r}"
+        ) from exc
+    if minutes[0] == minutes[1]:
+        raise ConfigError("polling.quiet_hours start and end must differ.")
+    return minutes[0], minutes[1]
+
+
 def load(config_path: str | Path | None = None) -> AppConfig:
     """Parse config and environment into a validated AppConfig."""
     config_path = Path(config_path) if config_path else ROOT / "config.yaml"
@@ -87,6 +115,33 @@ def load(config_path: str | Path | None = None) -> AppConfig:
             f"polling.interval_seconds is {interval:.0f}s. Under 15s is a fast way to "
             f"get a temporary Facebook block. 20s is the aggressive setting; 30s is "
             f"the safer one."
+        )
+
+    quiet_hours = _parse_quiet_hours(polling.get("quiet_hours"))
+    notifications_probe = _as_bool(notifications.get("probe"), False)
+    probe_every = max(1, int(_get(notifications, "probe_every", 2)))
+
+    # Not errors, but the settings that got an account's Marketplace search
+    # silently blocked after ~9,500 round-the-clock polls. Say so at startup.
+    if interval < 45:
+        log.warning(
+            "polling.interval_seconds is %.0fs. Continuous polling under 45s is "
+            "what got a Facebook account's Marketplace search silently blocked; "
+            "60s is the gentler setting.",
+            interval,
+        )
+    if quiet_hours is None:
+        log.warning(
+            "polling.quiet_hours is not set, so the watcher polls all night. "
+            "A nightly pause (e.g. \"00:30-07:00\") cuts Facebook traffic by about "
+            "a quarter and stops the round-the-clock pattern."
+        )
+    if notifications_probe and probe_every < 5:
+        log.warning(
+            "notifications.probe loads the notifications page every %d poll(s), "
+            "an extra Facebook page load each time. Turn it off or raise "
+            "probe_every unless you are measuring it.",
+            probe_every,
         )
 
     telegram_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -183,10 +238,8 @@ def load(config_path: str | Path | None = None) -> AppConfig:
         telegram_token=telegram_token,
         telegram_chat_id=telegram_chat_id,
         discord_webhook_url=discord_url,
-        notifications_probe=_as_bool(notifications.get("probe"), False),
-        notifications_probe_every=max(
-            1, int(_get(notifications, "probe_every", 2))
-        ),
+        notifications_probe=notifications_probe,
+        notifications_probe_every=probe_every,
         max_listed_minutes=max_listed,
         second_search=_as_bool(freshness.get("second_search"), False),
         second_search_radius_km=second_radius,
@@ -194,4 +247,5 @@ def load(config_path: str | Path | None = None) -> AppConfig:
             freshness.get("second_search_drop_max_price"), True
         ),
         alert_from_probe=_as_bool(notifications.get("alert_from_probe"), False),
+        quiet_hours=quiet_hours,
     )

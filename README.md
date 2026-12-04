@@ -300,6 +300,7 @@ systemd unit.
 | Discord: `404 Unknown Webhook` | Webhook deleted | Create a new one |
 | `Configuration problem: ...` at startup | Missing key, or token left in `.env.example` form | Read the message — it names the key |
 | Alerts stopped but no errors | PC slept | See *Running it continuously* |
+| `parsed=0` on every poll, but listings show in a normal browser | Facebook has silently blocked this account's Marketplace search (from polling too much) | Stop the bot for 24–48 h, then raise `interval_seconds`, set `quiet_hours`, turn `probe` off |
 | Probe log says `0 listing(s) visible` forever | Either no saved-search alert has fired, or the probe cannot read the page | `python tools/probe.py` — it separates the two |
 
 Logs: `data/logs/bot.log` (rotates at 5 MB, keeps 3 files).

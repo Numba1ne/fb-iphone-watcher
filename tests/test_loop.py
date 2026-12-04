@@ -751,6 +751,58 @@ async def main() -> int:
             await runner.poll_once()
             check("recovery resets consecutive empty counter", runner._consecutive_empty_polls == 0)
 
+    # 23. Inside quiet hours the loop makes no Facebook requests at all and
+    # closes the browser.
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cfg = make_cfg(Path(tmpdir), quiet_hours=(0, 1))
+        opened: list[str] = []
+
+        async def counting_open(session, cfg, url=None):
+            opened.append(url or "")
+            return FakePage()
+
+        runner = WatcherRunner(cfg)
+        with (
+            patch.object(runner_mod, "BrowserSession", lambda cfg: FakeSession()),
+            patch.object(runner_mod, "open_search", counting_open),
+            patch.object(runner_mod, "quiet_seconds_left", lambda window, now: 3600.0),
+            _capture_runner_log() as logs,
+        ):
+            await runner.start()
+            await asyncio.sleep(0.3)
+            check("quiet hours: browser closed", runner._session is None)
+            await runner.stop()
+        check("quiet hours: no search page is opened", opened == [] and runner.status.poll_count == 0)
+        check("quiet hours: the pause is logged", any(m.startswith("Quiet hours: pausing") for m in logs))
+
+    # 24. When quiet hours end the browser reopens and the first poll is a
+    # silent warm-up, so the night's backlog is recorded, not announced.
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cfg = make_cfg(Path(tmpdir), quiet_hours=(0, 1))
+        sent: list[Listing] = []
+        windows = iter([0.01])
+        runner = WatcherRunner(cfg)
+
+        async def fast_wait(seconds, *, jitter=True):
+            await asyncio.sleep(0)
+
+        runner._wait = fast_wait
+        p1, p2, p3, p4, p5, p6 = _patches(CARD_LIST, sent, ages=minutes(60))
+        with (
+            p1, p2, p3, p4, p5, p6,
+            patch.object(runner_mod, "quiet_seconds_left", lambda window, now: next(windows, None)),
+            _capture_runner_log() as logs,
+        ):
+            runner._startup_poll = False   # as if it had been running all evening
+            await runner.start()
+            await _wait_for_polls(runner, 1)
+            await runner.stop()
+        check("quiet hours end: polling resumes", any(m == "Quiet hours over: resuming polls" for m in logs))
+        check(
+            "quiet hours end: first poll is a silent warm-up",
+            sent == [] and any(m.startswith("RECORDED (startup)") for m in logs),
+        )
+
     print()
     if failures:
         print(f"{len(failures)} check(s) failed")

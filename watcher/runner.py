@@ -18,7 +18,7 @@ import random
 import re
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import filters
@@ -59,6 +59,25 @@ _EMPTY_POLL_MAX_BACKOFF_S = 15 * 60
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def quiet_seconds_left(window: tuple[int, int] | None, now: datetime) -> float | None:
+    """Seconds until the quiet window ends, or None when outside it.
+
+    `window` is (start, end) in minutes since local midnight and may wrap past
+    midnight. Pure, so the boundaries can be tested without a clock.
+    """
+    if window is None:
+        return None
+    start, end = window
+    current = now.hour * 60 + now.minute + now.second / 60.0
+    if start < end:
+        inside = start <= current < end
+    else:
+        inside = current >= start or current < end
+    if not inside:
+        return None
+    return ((end - current) % (24 * 60)) * 60.0
 
 
 @dataclass
@@ -225,6 +244,18 @@ class WatcherRunner:
 
         try:
             while not self._stop_requested:
+                # Quiet hours: no Facebook traffic at all, browser closed. A
+                # bot that polls every 45s around the clock is the pattern that
+                # got an account's search silently blocked; people sleep.
+                quiet = quiet_seconds_left(cfg.quiet_hours, datetime.now())
+                if quiet is not None:
+                    if not await self._sleep_through_quiet_hours(quiet):
+                        return
+                    failures = 0
+                    polls_since_restart = 0
+                    if self._stop_requested:
+                        break
+
                 wait = cfg.interval_seconds
                 started = _utc_now()
                 cycle_start = time.monotonic()
@@ -341,9 +372,37 @@ class WatcherRunner:
             self.status.last_error = f"Browser failed to start: {exc}"
             return False
 
-    async def _wait(self, seconds: float) -> None:
+    async def _sleep_through_quiet_hours(self, seconds: float) -> bool:
+        """Close the browser, wait out the quiet window, then reopen it.
+
+        Returns False only if the browser cannot be restarted afterwards. The
+        first poll afterwards is a warm-up again, so the night's backlog is
+        recorded quietly rather than announced; anything proven fresh by its
+        timestamp is still alerted.
+        """
+        resume_at = datetime.now() + timedelta(seconds=seconds)
+        log.info(
+            "Quiet hours: pausing polls until %s (%.0f min)",
+            resume_at.strftime("%H:%M"),
+            seconds / 60.0,
+        )
+        if self._session is not None:
+            await self._session.stop()
+            self._session = None
+        await self._wait(seconds, jitter=False)
+        if self._stop_requested:
+            return True
+        log.info("Quiet hours over: resuming polls")
+        self._startup_poll = True
+        self._consecutive_empty_polls = 0
+        self._empty_streak_alerted = False
+        return await self._start_browser()
+
+    async def _wait(self, seconds: float, *, jitter: bool = True) -> None:
         """Sleep, honouring stop and 'poll now', while publishing the countdown."""
-        wait = seconds + random.uniform(-self.cfg.jitter_seconds, self.cfg.jitter_seconds)
+        wait = seconds
+        if jitter:
+            wait += random.uniform(-self.cfg.jitter_seconds, self.cfg.jitter_seconds)
         wait = max(5.0, wait)
         deadline = time.monotonic() + wait
         while not self._stop_requested:

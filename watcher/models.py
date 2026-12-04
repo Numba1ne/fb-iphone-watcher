@@ -311,6 +311,9 @@ class AppConfig:
     second_search_drop_max_price: bool = True
     # Alert straight from the notifications page, before the search shows it.
     alert_from_probe: bool = False
+    # Local-time window (minutes since midnight: start, end) when no polls are
+    # made and the browser is closed. May wrap past midnight. None = always on.
+    quiet_hours: tuple[int, int] | None = None
 
     def with_overrides(
         self,

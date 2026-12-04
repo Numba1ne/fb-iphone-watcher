@@ -20,12 +20,17 @@ search:
   search_url_override: ""
 
 polling:
-  # Aggressive detection. 20s is about as fast as this is worth running: a poll
-  # takes several seconds to load and parse, so real cadence is bounded by poll
-  # duration long before it is bounded by this number. Hard minimum is 15 —
-  # anything faster is a fast route to a temporary Facebook block.
-  interval_seconds: 20
-  jitter_seconds: 3          # random +/- seconds so polling isn't metronomic
+  # How often to check. 60s is the recommended setting: polling every 45s
+  # around the clock for about a week got an account's Marketplace search
+  # silently blocked (searches returned 0 listings while the bot looked
+  # healthy). A poll also takes several seconds to load and parse, so real
+  # cadence is bounded by poll duration before this number. Hard minimum is 15.
+  interval_seconds: 60
+  jitter_seconds: 10         # random +/- seconds so polling isn't metronomic
+  # No polling inside this local-time window, and the browser is closed. Can
+  # wrap past midnight ("23:30-07:00"). The first poll afterwards records the
+  # night's listings quietly. Leave empty ("") to poll around the clock.
+  quiet_hours: "00:30-07:00"
   max_cards: 30              # newest-first, so the top of the page is enough
   # Restart Chromium every N polls. Frequent restarts shed per-profile
   # staleness and memory growth, which matter on a 24/7 run. 15–25 is the
@@ -39,8 +44,9 @@ polling:
 freshness:
   # A second search with slightly different parameters, merged into the same
   # poll and de-duplicated by listing id. This catches listings whose price or
-  # distance the primary search's parameters exclude. Set false to poll once.
-  second_search: true
+  # distance the primary search's parameters exclude, but it doubles the page
+  # loads per poll. Off by default to keep Facebook traffic down.
+  second_search: false
   second_search_radius_km: 40         # usually wider than search.radius_km
   second_search_drop_max_price: true  # secondary ignores search.max_price
 
@@ -95,14 +101,15 @@ notifications:
 
   # Saved-search probe. Requires a saved search created on the account
   # (python tools/save_search.py). Every `probe_every` polls, read the Facebook
-  # notifications page.
+  # notifications page. Each probe is an extra Facebook page load, so keep it
+  # off unless you are measuring it, and keep probe_every at 5 or more.
   probe: false
   # Alert straight from a notification, before the search poll sees the item.
   # This is the fastest possible path, but a notification carries only text,
   # so filters run against that text. Off by default; a claimed id stops the
   # next poll alerting the same listing twice.
   alert_from_probe: false
-  probe_every: 2
+  probe_every: 10
 
 paths:
   db: "data/bot.db"
