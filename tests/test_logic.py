@@ -445,6 +445,42 @@ def test_console_logging_quiet_only_for_unrotated_files():
             assert _console_is_unrotated_file() is False
 
 
+def test_schedule_8am_to_8pm():
+    from datetime import datetime
+
+    from watcher.config import _parse_quiet_hours
+    from watcher.runner import quiet_seconds_left
+
+    window = _parse_quiet_hours("20:00-08:00")
+    assert window == (1200, 480)
+
+    def at(hour, minute):
+        return datetime(2026, 12, 15, hour, minute)
+
+    assert quiet_seconds_left(window, at(8, 0)) is None, "awake at 08:00"
+    assert quiet_seconds_left(window, at(12, 0)) is None
+    assert quiet_seconds_left(window, at(19, 59)) is None, "awake until 20:00"
+    assert quiet_seconds_left(window, at(20, 0)) == 12 * 3600, "asleep from 20:00"
+    assert quiet_seconds_left(window, at(23, 0)) == 9 * 3600
+    assert quiet_seconds_left(window, at(7, 59)) == 60, "wakes at 08:00"
+
+
+def test_pause_switch():
+    from dataclasses import replace
+
+    from tests.test_notify import base_config
+    from watcher import pause
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = replace(base_config(telegram=False, discord=False), db_path=str(Path(tmp) / "data" / "bot.db"))
+        assert not pause.is_paused(cfg)
+        assert pause.resume(cfg) is False, "resuming a running bot is a no-op"
+        pause.pause(cfg)
+        assert pause.is_paused(cfg)
+        assert pause.resume(cfg) is True
+        assert not pause.is_paused(cfg)
+
+
 if __name__ == "__main__":
     failed = 0
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]

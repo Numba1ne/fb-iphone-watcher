@@ -231,9 +231,14 @@ The bot only works while your PC is awake and logged in. **Set your machine
 not to sleep** or polling pauses:
 
 The default `quiet_hours` is `20:00-08:00`, so the bot works 8am-8pm and
-sleeps the rest of the night. To turn it off and on on days you are not
-using it, use the **Start** / **Stop** buttons on the dashboard
-(`http://127.0.0.1:8765`); quiet hours resume automatically the next morning.
+sleeps the rest of the night.
+
+**Turning it off on a day you are not using it:** double-click
+`pause.command` (macOS), or run `python main.py --pause`. The bot stops polling
+within seconds and sends a "paused" message to Discord/Telegram. It stays off,
+even across 8am, until you double-click `resume.command` (or run
+`python main.py --resume`). It works while the bot keeps running in the
+background, and needs no dashboard.
 
 - Windows: Settings → System → Power → Screen and sleep → *Sleep: Never*
   (or `powercfg /change standby-timeout-ac 0`)

@@ -50,9 +50,18 @@ def seed(db_path: str) -> None:
             ("12", "iPhone 15 256GB", 900, "Sutton", False),
         ]:
             store.claim(Listing.from_card(l_id, title, price, loc), now="2026-11-06T12:00:00", alert=alert)
-        store.record_poll(started_at="2026-11-23T12:00:00", finished_at="2026-11-23T12:00:05",
+        # Relative to now: poll history is pruned after 14 days, so fixed
+        # dates make this test fail once the calendar moves past them.
+        from datetime import datetime, timedelta, timezone
+
+        base = datetime.now(timezone.utc) - timedelta(hours=1)
+
+        def stamp(seconds: int) -> str:
+            return (base + timedelta(seconds=seconds)).isoformat(timespec="seconds")
+
+        store.record_poll(started_at=stamp(0), finished_at=stamp(5),
                           parsed=24, new=2, ok=True)
-        store.record_poll(started_at="2026-11-23T12:01:00", finished_at="2026-11-23T12:01:04",
+        store.record_poll(started_at=stamp(60), finished_at=stamp(64),
                           parsed=0, new=0, ok=False, error="network down")
 
 

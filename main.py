@@ -4,6 +4,8 @@
     python main.py --dashboard      open the web dashboard (starts watching too)
     python main.py --login          one-time manual Facebook login
     python main.py --test-notify    send a sample alert to each channel
+    python main.py --pause          turn the running bot off (until --resume)
+    python main.py --resume         turn it back on
     python main.py --once --debug   single poll, dump HTML, then exit
 """
 
@@ -127,6 +129,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=8765, help="Dashboard port (default 8765)")
     parser.add_argument("--login", action="store_true", help="Open a browser to log in to Facebook")
     parser.add_argument("--test-notify", action="store_true", help="Send a sample alert")
+    parser.add_argument("--pause", action="store_true", help="Turn the running bot off until --resume")
+    parser.add_argument("--resume", action="store_true", help="Turn a paused bot back on")
     parser.add_argument("--once", action="store_true", help="Poll once then exit")
     parser.add_argument("--debug", action="store_true", help="Dump HTML when parsing looks wrong")
     parser.add_argument("--headless", choices=["true", "false"], help="Override headless setting")
@@ -156,6 +160,19 @@ def main() -> int:
         )
     except ValueError as exc:
         return _explain_and_wait(f"\n{exc}\n", 1)
+
+    if args.pause or args.resume:
+        from watcher import pause as pause_switch
+
+        if args.pause:
+            pause_switch.pause(cfg)
+            print("\n  Bot paused. It stops polling within a few seconds and stays off\n"
+                  "  until you run resume.\n")
+        elif pause_switch.resume(cfg):
+            print("\n  Bot resumed. It starts polling again within a few seconds.\n")
+        else:
+            print("\n  The bot was not paused, so there is nothing to resume.\n")
+        return 0
 
     if args.dashboard and not _port_available(args.port):
         return _explain_and_wait(

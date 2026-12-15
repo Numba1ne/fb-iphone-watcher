@@ -22,6 +22,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import filters
+from . import pause as pause_mod
 from .browser import BrowserSession, SessionExpired
 from .endpoint import EndpointError, EndpointUnavailable, MarketplaceEndpoint
 from .housekeeping import Housekeeper
@@ -247,6 +248,16 @@ class WatcherRunner:
 
         try:
             while not self._stop_requested:
+                # Manual pause (data/paused): no traffic, browser closed, until
+                # the file is removed. Checked before quiet hours so a paused
+                # day stays paused when the morning window ends.
+                if pause_mod.is_paused(cfg):
+                    if not await self._sleep_while_paused():
+                        return
+                    failures = 0
+                    polls_since_restart = 0
+                    continue
+
                 # Quiet hours: no Facebook traffic at all, browser closed. A
                 # bot that polls every 45s around the clock is the pattern that
                 # got an account's search silently blocked; people sleep.
@@ -256,8 +267,9 @@ class WatcherRunner:
                         return
                     failures = 0
                     polls_since_restart = 0
-                    if self._stop_requested:
-                        break
+                    # Re-check from the top: the pause flag may have appeared
+                    # while asleep, and the browser has only just reopened.
+                    continue
 
                 wait = cfg.interval_seconds
                 started = _utc_now()
@@ -375,6 +387,32 @@ class WatcherRunner:
             self.status.state = "failed"
             self.status.last_error = f"Browser failed to start: {exc}"
             return False
+
+    async def _sleep_while_paused(self) -> bool:
+        """Close the browser and wait for data/paused to be removed.
+
+        Returns False only if the browser cannot be restarted afterwards. Like
+        quiet hours, the first poll after resuming is a silent warm-up.
+        """
+        log.info("Paused: no polls until `main.py --resume` (or resume.command)")
+        if self._session is not None:
+            await self._session.stop()
+            self._session = None
+        self.status.state = "paused"
+        async with Notifier(self.cfg) as notifier:
+            await notifier.send_text("⏸ Marketplace watcher paused. Run resume to turn it back on.")
+        while pause_mod.is_paused(self.cfg) and not self._stop_requested:
+            await asyncio.sleep(5)
+        if self._stop_requested:
+            return True
+        log.info("Resumed: polling again")
+        self.status.state = "running"
+        self._startup_poll = True
+        self._consecutive_empty_polls = 0
+        self._empty_streak_alerted = False
+        async with Notifier(self.cfg) as notifier:
+            await notifier.send_text("▶️ Marketplace watcher resumed.")
+        return await self._start_browser()
 
     async def _sleep_through_quiet_hours(self, seconds: float) -> bool:
         """Close the browser, wait out the quiet window, then reopen it.

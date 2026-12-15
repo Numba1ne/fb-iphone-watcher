@@ -803,6 +803,35 @@ async def main() -> int:
             sent == [] and any(m.startswith("RECORDED (startup)") for m in logs),
         )
 
+    # 25. The manual pause switch: while data/paused exists the loop makes no
+    # Facebook requests and has no browser; removing it resumes polling.
+    with tempfile.TemporaryDirectory() as tmpdir:
+        from watcher import pause as pause_switch
+
+        cfg = make_cfg(Path(tmpdir))
+        sent: list[Listing] = []
+        runner = WatcherRunner(cfg)
+        pause_switch.pause(cfg)
+        p1, p2, p3, p4, p5, p6 = _patches(CARD_LIST, sent, ages=minutes(60))
+        real_sleep = asyncio.sleep
+
+        async def quick_sleep(seconds, *args, **kwargs):
+            await real_sleep(min(seconds, 0.02))
+
+        with p1, p2, p3, p4, p5, p6, patch.object(asyncio, "sleep", quick_sleep):
+            with _capture_runner_log() as logs:
+                await runner.start()
+                await real_sleep(0.3)
+                check(
+                    "paused: no poll made and state is paused",
+                    runner.status.poll_count == 0 and runner.status.state == "paused",
+                )
+                check("paused: browser is closed", runner._session is None)
+                pause_switch.resume(cfg)
+                await _wait_for_polls(runner, 1)
+                await runner.stop()
+        check("resume: polling restarts", any(m == "Resumed: polling again" for m in logs))
+
     print()
     if failures:
         print(f"{len(failures)} check(s) failed")

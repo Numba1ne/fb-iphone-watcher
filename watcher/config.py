@@ -133,8 +133,8 @@ def load(config_path: str | Path | None = None) -> AppConfig:
     if quiet_hours is None:
         log.warning(
             "polling.quiet_hours is not set, so the watcher polls all night. "
-            "A nightly pause (e.g. \"20:00-08:00\") keeps it to 8am-8pm and "
-            "a quarter and stops the round-the-clock pattern."
+            "A nightly pause (e.g. \"20:00-08:00\", which keeps it to 8am-8pm) "
+            "cuts Facebook traffic and stops the round-the-clock pattern."
         )
     if notifications_probe and probe_every < 5:
         log.warning(
