@@ -16,6 +16,7 @@ import asyncio
 import logging
 import signal
 import sys
+from pathlib import Path
 
 from watcher import config as config_loader
 from watcher.logging_setup import configure as configure_logging
@@ -34,6 +35,52 @@ def _handle_stop(signum: int, frame: object) -> None:
     _SHUTDOWN = True
 
 
+# While waiting for someone to sign in again: how often to look for the new
+# login, and how often to repeat the "still signed out" alert.
+_LOGIN_CHECK_S = 30
+_LOGIN_REMINDER_S = 6 * 3600
+
+
+async def _wait_for_new_login(
+    cfg: AppConfig,
+    *,
+    check_every: float = _LOGIN_CHECK_S,
+    remind_every: float = _LOGIN_REMINDER_S,
+) -> bool:
+    """Sit idle, with the browser closed, until a fresh sign-in is saved.
+
+    Exiting instead would hand the problem to the LaunchAgent, which restarts
+    the process at once: it would hit Facebook again with the dead session and
+    send the same alert every few minutes. A sign-in (tools/login.py) rewrites
+    data/browser-state.json, so a newer file means someone has logged in.
+    Returns False if the process is asked to stop first.
+    """
+    state = Path(cfg.user_data_dir).parent / "browser-state.json"
+
+    def stamp() -> float:
+        return state.stat().st_mtime if state.exists() else 0.0
+
+    baseline = stamp()
+    log.error(
+        "Signed out of Facebook: not polling. Run `python tools/login.py` "
+        "(stop the bot first); it resumes by itself afterwards."
+    )
+    since_reminder = 0.0
+    while not _SHUTDOWN:
+        await asyncio.sleep(check_every)
+        since_reminder += check_every
+        if stamp() > baseline:
+            log.info("New Facebook login detected: resuming polls")
+            return True
+        if since_reminder >= remind_every:
+            since_reminder = 0.0
+            async with Notifier(cfg) as notifier:
+                await notifier.alert_session_expired(
+                    "Still signed out, and not polling."
+                )
+    return False
+
+
 async def run_terminal(cfg: AppConfig, *, once: bool = False) -> int:
     """No-dashboard mode: run the loop until Ctrl+C or the session expires."""
     runner = WatcherRunner(cfg)
@@ -44,6 +91,11 @@ async def run_terminal(cfg: AppConfig, *, once: bool = False) -> int:
         status = runner.status
         if status.state == "failed":
             await runner.stop()
+            if status.session_expired and not once:
+                if not await _wait_for_new_login(cfg):
+                    return 2
+                await runner.start()
+                continue
             return 2
         if once and status.poll_count >= 1:
             await runner.stop()

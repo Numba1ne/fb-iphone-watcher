@@ -481,6 +481,52 @@ def test_pause_switch():
         assert not pause.is_paused(cfg)
 
 
+def test_signed_out_waits_for_new_login_instead_of_exiting():
+    import asyncio
+    import os
+    import time
+    from dataclasses import replace
+    from unittest.mock import patch
+
+    import main as main_mod
+    from tests.test_notify import base_config
+
+    with tempfile.TemporaryDirectory() as tmp:
+        profile = Path(tmp) / "browser-profile"
+        profile.mkdir()
+        cfg = replace(
+            base_config(telegram=False, discord=False),
+            user_data_dir=str(profile),
+        )
+        state = Path(tmp) / "browser-state.json"
+        state.write_text("{}")
+        old = time.time() - 100
+        os.utime(state, (old, old))
+
+        reminders: list[str] = []
+        sleeps = {"n": 0}
+
+        async def fake_sleep(seconds):
+            sleeps["n"] += 1
+            if sleeps["n"] == 3:   # someone runs tools/login.py
+                state.write_text("{}")
+
+        async def fake_alert(self, detail):
+            reminders.append(detail)
+
+        from watcher.notify import Notifier
+
+        with patch.object(main_mod.asyncio, "sleep", fake_sleep), patch.object(
+            Notifier, "alert_session_expired", fake_alert
+        ):
+            resumed = asyncio.run(
+                main_mod._wait_for_new_login(cfg, check_every=30, remind_every=60)
+            )
+        assert resumed is True, "a newer browser-state.json means someone signed in"
+        assert sleeps["n"] == 3
+        assert len(reminders) == 1, "one reminder after 60s of waiting, not one per check"
+
+
 if __name__ == "__main__":
     failed = 0
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
