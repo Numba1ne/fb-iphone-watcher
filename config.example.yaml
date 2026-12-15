@@ -30,7 +30,9 @@ polling:
   # No polling inside this local-time window, and the browser is closed. Can
   # wrap past midnight ("23:30-07:00"). The first poll afterwards records the
   # night's listings quietly. Leave empty ("") to poll around the clock.
-  quiet_hours: "00:30-07:00"
+  # No polling inside this local-time window, browser closed. Wraps past
+  # midnight. "20:00-08:00" keeps the bot to 8am-8pm (asleep 8pm-8am).
+  quiet_hours: "20:00-08:00"
   max_cards: 30              # newest-first, so the top of the page is enough
   # Restart Chromium every N polls. Frequent restarts shed per-profile
   # staleness and memory growth, which matter on a 24/7 run. 15–25 is the

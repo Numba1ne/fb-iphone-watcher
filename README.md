@@ -230,6 +230,11 @@ back, so leave it at `1` unless you have a reason.
 The bot only works while your PC is awake and logged in. **Set your machine
 not to sleep** or polling pauses:
 
+The default `quiet_hours` is `20:00-08:00`, so the bot works 8am-8pm and
+sleeps the rest of the night. To turn it off and on on days you are not
+using it, use the **Start** / **Stop** buttons on the dashboard
+(`http://127.0.0.1:8765`); quiet hours resume automatically the next morning.
+
 - Windows: Settings → System → Power → Screen and sleep → *Sleep: Never*
   (or `powercfg /change standby-timeout-ac 0`)
 - macOS: System Settings → Lock Screen → "Prevent automatic sleeping" — or
